@@ -1,123 +1,78 @@
-import json
+"""Trains the model on the newest data in S3 and uploads it for the prediction Lambda."""
+import os
+import re
+
 import boto3
 import joblib
-import os
-from io import BytesIO
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, classification_report
+from sklearn.model_selection import train_test_split
 
 # --- CONFIGURATION ---
-BUCKET_NAME = 'breast-cancer-prediction-models'
-MODEL_KEY = 'latest_model.pkl'
-DYNAMODB_TABLE = 'Patient_Entries'  # Updated to match your existing table
-SNS_TOPIC_ARN = 'arn:aws:sns:eu-central-1:469541406278:MalignantAlerts'
+DATA_PATH = 'data/clean-data.csv'  # used when S3 has no data
+DATA_BUCKET = os.environ.get('DATA_BUCKET', 'breast-cancer-cleaneddata')
+MODEL_FILENAME = 'latest_model.pkl'
+BUCKET_NAME = os.environ.get('MODEL_BUCKET', 'breast-cancer-prediction-models')
 
-s3 = boto3.client('s3')
-dynamodb = boto3.resource('dynamodb')
-sns = boto3.client('sns')
-table = dynamodb.Table(DYNAMODB_TABLE)
+# The 30 measurements, in the order the website sends them.
+PARTS = ['radius', 'texture', 'perimeter', 'area', 'smoothness', 'compactness',
+         'concavity', 'concave points', 'symmetry', 'fractal_dimension']
+FEATURES = [f'{part}_{kind}' for kind in ('mean', 'se', 'worst') for part in PARTS]
 
-def load_model_from_s3():
-    print("Loading model from S3...")
-    response = s3.get_object(Bucket=BUCKET_NAME, Key=MODEL_KEY)
-    model_stream = BytesIO(response['Body'].read())
-    model = joblib.load(model_stream)
-    print("Model loaded successfully.")
+def newest_data_file(s3):
+    """The highest patient_data_vN.csv that the sync Lambda wrote, or the first dataset."""
+    versions = [0]
+    for page in s3.get_paginator('list_objects_v2').paginate(Bucket=DATA_BUCKET, Prefix='patient_data_v'):
+        for obj in page.get('Contents', []):
+            match = re.fullmatch(r'patient_data_v(\d+)\.csv', obj['Key'])
+            if match:
+                versions.append(int(match.group(1)))
+    return f'patient_data_v{max(versions)}.csv' if max(versions) else 'clean-data.csv'
+
+def load_data(s3):
+    """Returns the 30 measurements and the diagnosis (1 = malignant, 0 = benign)."""
+    try:
+        key = newest_data_file(s3)
+        df = pd.read_csv(s3.get_object(Bucket=DATA_BUCKET, Key=key)['Body'])
+        print(f'Data: s3://{DATA_BUCKET}/{key}')
+    except Exception as e:
+        print(f'No data from S3 ({e})')
+        if os.path.exists(DATA_PATH):
+            print(f'Data: {DATA_PATH}')
+            df = pd.read_csv(DATA_PATH)
+        else:
+            print("Data: scikit-learn's copy of the same dataset")
+            from sklearn.datasets import load_breast_cancer
+            data = load_breast_cancer()
+            # scikit-learn uses 0 = malignant, the opposite of this project
+            return pd.DataFrame(data.data, columns=FEATURES), pd.Series(1 - data.target)
+
+    # Only the named measurements: the files also have an id or a row number.
+    df = df[df['diagnosis'].isin(['M', 'B'])].dropna(subset=FEATURES)
+    return df[FEATURES], df['diagnosis'].map({'M': 1, 'B': 0})
+
+def train_and_upload_model():
+    s3 = boto3.client('s3')
+    X, y = load_data(s3)
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+    model = RandomForestClassifier(n_estimators=100, random_state=42)
+    model.fit(X_train.to_numpy(), y_train)
+
+    y_pred = model.predict(X_test.to_numpy())
+    print('Accuracy:', accuracy_score(y_test, y_pred))
+    print(classification_report(y_test, y_pred, target_names=['Benign', 'Malignant']))
+
+    joblib.dump(model, MODEL_FILENAME)
+    print(f'Model saved locally as {MODEL_FILENAME}')
+    try:
+        s3.upload_file(MODEL_FILENAME, BUCKET_NAME, MODEL_FILENAME)
+        print(f'Uploaded to s3://{BUCKET_NAME}/{MODEL_FILENAME}')
+    except Exception as e:
+        print(f'Upload failed: {e}')
+        print('Check that the AWS credentials are configured.')
     return model
 
-# Load model globally to reuse across invocations
-model = load_model_from_s3()
-
-def process_doctor_feedback(body):
-    """Handles the Tick/Cross feedback from the doctor."""
-    case_id = body.get('id')
-    resolution = body.get('resolution')  # 'confirmed_malignant' or 'confirmed_benign'
-
-    if not case_id or not resolution:
-        return {'statusCode': 400, 'body': json.dumps('Missing id or resolution')}
-
-    print(f"Processing feedback for Case {case_id}: {resolution}")
-
-    # Update DynamoDB
-    try:
-        table.update_item(
-            Key={'id': case_id},
-            UpdateExpression="SET doctor_resolution = :r, status = :s",
-            ExpressionAttributeValues={
-                ':r': resolution,
-                ':s': 'Resolved'
-            }
-        )
-        return {'statusCode': 200, 'body': json.dumps(f"Case {case_id} resolved as {resolution}")}
-    except Exception as e:
-        print(f"Error updating DynamoDB: {str(e)}")
-        return {'statusCode': 500, 'body': json.dumps(f"Database error: {str(e)}")}
-
-def lambda_handler(event, context):
-    try:
-        print("Received event:", json.dumps(event))
-        
-        # Parse body
-        if 'body' in event:
-            if isinstance(event['body'], str):
-                body = json.loads(event['body'])
-            else:
-                body = event['body']
-        else:
-            body = event
-
-        # CHECK OPERATION TYPE
-        if body.get('operation') == 'feedback':
-            return process_doctor_feedback(body)
-
-        # --- PREDICTION LOGIC ---
-        # Expecting 'features' list in the body
-        features = body.get('features')
-        case_id = body.get('id', 'unknown_id')
-
-        if not features:
-            return {
-                'statusCode': 400,
-                'body': json.dumps("Error: 'features' list is required.")
-            }
-
-        # Predict directly from list (No Pandas needed)
-        # Scikit-learn expects a 2D array: [[f1, f2, ...]]
-        prediction = model.predict([features])
-        result = 'M' if prediction[0] == 1 else 'B'
-
-        print(f"Prediction for {case_id}: {result}")
-
-        # Save to DynamoDB
-        item = {
-            'id': case_id,
-            'features': str(features),  # Store as string or list
-            'prediction': result,
-            'status': 'Pending Review'
-        }
-        table.put_item(Item=item)
-
-        # Send SNS Alert if Malignant
-        if result == 'M':
-            message = (
-                f"URGENT: Malignant Case Detected\n\n"
-                f"Case ID: {case_id}\n"
-                f"Prediction: Malignant (M)\n"
-                f"Status: Pending Doctor Review\n\n"
-                f"Please log in to the dashboard to review this case immediately."
-            )
-            sns.publish(
-                TopicArn=SNS_TOPIC_ARN,
-                Message=message,
-                Subject=f"Alert: Malignant Case {case_id}"
-            )
-
-        return {
-            'statusCode': 200,
-            'body': json.dumps({'prediction': result, 'id': case_id})
-        }
-
-    except Exception as e:
-        print(f"Error: {str(e)}")
-        return {
-            'statusCode': 500,
-            'body': json.dumps(f"Internal Server Error: {str(e)}")
-        }
+if __name__ == '__main__':
+    train_and_upload_model()

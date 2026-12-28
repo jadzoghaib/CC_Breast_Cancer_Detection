@@ -3,9 +3,8 @@ import random
 import os
 
 # Path to the dataset
-# Using the absolute path found in the system
-DATA_PATH = r"C:\Users\Jad Zoghaib\OneDrive\Desktop\CC_Breast_Cancer\Breast-cancer-risk-prediction\data\clean-data.csv"
 OUTPUT_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_PATH = os.path.join(OUTPUT_DIR, "..", "clean-data.csv")
 
 def load_data(path):
     malignant = []

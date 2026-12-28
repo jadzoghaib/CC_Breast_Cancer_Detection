@@ -1,0 +1,10 @@
+# Keys and secrets
+*.pem
+*.key
+.env
+
+# Built or temporary files
+__pycache__/
+.pytest_cache/
+.ipynb_checkpoints/
+*.pkl
