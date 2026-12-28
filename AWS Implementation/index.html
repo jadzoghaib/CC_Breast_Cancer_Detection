@@ -41,7 +41,9 @@
     </style>
     <script>
         // --- CONFIGURATION ---
+        // The address of your API Gateway route. The project's own one is switched off.
         const PREDICT_URL = 'https://qu6y4f29lg.execute-api.eu-central-1.amazonaws.com/predict';
+        const MAX_ROWS = 1000; // one request per patient
 
         // --- CONSTANTS ---
         const FEATURE_NAMES = [
@@ -53,6 +55,8 @@
         // --- STATE ---
         let loadedData = []; // Stores objects: { id: string, features: number[] }
         let openCases = [];  // Stores Malignant cases waiting for review
+
+        const accessCode = () => document.getElementById('access-code').value;
 
         // --- NAVIGATION ---
         function showView(viewId) {
@@ -75,62 +79,56 @@
         }
 
         function parseCSV(csvText, fileName) {
-            try {
-                // 1. Extract Base ID from Filename
-                // Example: "sample_patient_569.csv" -> "569"
-                const nameNoExt = fileName.substring(0, fileName.lastIndexOf('.')) || fileName;
-                const parts = nameNoExt.split(/[_-\s]+/);
-                const baseId = parts[parts.length - 1];
+            loadedData = [];
+            document.getElementById('confirm-btn').disabled = true;
+            document.getElementById('analyze-btn').disabled = true;
+            const notice = document.getElementById('file-notice');
+            notice.innerText = '';
+            renderTable(loadedData);
 
-                const lines = csvText.split('\n').filter(line => line.trim() !== '');
-                loadedData = [];
-                
-                // Determine start row (Skip header if present)
-                let startRow = 0;
-                if (/[a-zA-Z]/.test(lines[0])) {
-                    startRow = 1;
-                }
+            const rows = csvText.replace(/^\uFEFF/, '').split(/\r?\n/)
+                .map((line, i) => ({ line: i + 1, cells: line.split(line.includes(';') ? ';' : ',').map(v => v.trim().replace(/^"(.*)"$/, '$1')) }))
+                .filter(r => r.cells.some(v => v !== ''));
+            const isNumber = v => v !== '' && Number.isFinite(Number(v));
 
-                // Parse rows
-                const tempRows = [];
-                for (let i = startRow; i < Math.min(lines.length, 101); i++) { 
-                    const rawValues = lines[i].split(',');
-                    
-                    // Filter for numeric values (to find features)
-                    const numericValues = rawValues
-                        .map(v => parseFloat(v))
-                        .filter(v => !isNaN(v));
-
-                    // We need at least 30 numeric features
-                    if (numericValues.length >= 30) {
-                        const features = numericValues.slice(-30);
-                        tempRows.push(features);
-                    }
-                }
-
-                if (tempRows.length === 0) {
-                    alert("Could not parse any valid rows with 30 numeric features. Please check your CSV format.");
-                    return;
-                }
-
-                // Assign IDs based on filename
-                loadedData = tempRows.map((features, index) => {
-                    // If single row, use the filename ID directly (e.g. "569")
-                    // If multiple rows, append index (e.g. "569-1", "569-2")
-                    let caseId = baseId;
-                    if (tempRows.length > 1) {
-                        caseId = `${baseId}-${index + 1}`;
-                    }
-                    return { id: caseId, features: features };
-                });
-
-                renderTable(loadedData);
-                document.getElementById('confirm-btn').disabled = false;
-                
-            } catch (e) {
-                console.error(e);
-                alert("Error parsing CSV: " + e.message);
+            // "842302,M,17.99,..." is a patient, "id,diagnosis,radius_mean,..." is a header.
+            const header = rows.length && !rows[0].cells.some(v => /^[-+]?\d/.test(v)) ? rows.shift().cells : null;
+            const columns = header && FEATURE_NAMES.map(n => header.indexOf(n));
+            if (header && columns.includes(-1)) {
+                const missing = FEATURE_NAMES.filter((n, i) => columns[i] === -1);
+                notice.innerText = `Nothing loaded. These columns are missing from the file: ${missing.join(', ')}`;
+                notice.style.color = '#c62828';
+                return;
             }
+
+            // Without a header the 30 measurements are the last 30 columns.
+            const baseId = fileName.replace(/\.[^.]*$/, '').split(/[_\s-]+/).pop();
+            const problems = [], used = new Set();
+            for (const [index, row] of rows.entries()) {
+                const c = row.cells, start = c.length - FEATURE_NAMES.length;
+                const values = columns ? columns.map(i => c[i] ?? '') : start >= 0 ? c.slice(start) : null;
+                const bad = values ? FEATURE_NAMES.filter((n, i) => !isNumber(values[i])) : null;
+                if (!values || bad.length) {
+                    // Never guess: a gap would move every later value to the wrong column.
+                    problems.push(`Line ${row.line}: ${values ? 'no valid number for ' + bad.join(', ') : 'fewer than 30 values'}`);
+                    continue;
+                }
+                const idColumn = header ? header.indexOf('id') : start > 0 && !/^[MB]$/i.test(c[0]) ? 0 : -1;
+                let id = (idColumn >= 0 && c[idColumn]) || (rows.length > 1 ? `${baseId}-${index + 1}` : baseId);
+                for (let n = 2, first = id; used.has(id); n++) id = `${first}-${n}`;
+                used.add(id);
+                loadedData.push({ id, features: values.map(Number) });
+            }
+
+            if (loadedData.length > MAX_ROWS) {
+                problems.unshift(`Only the first ${MAX_ROWS} of ${loadedData.length} patients were loaded. Split the file to analyse the rest.`);
+                loadedData.length = MAX_ROWS;
+            }
+            renderTable(loadedData);
+            document.getElementById('confirm-btn').disabled = loadedData.length === 0;
+            notice.innerText = [`${loadedData.length} patients loaded.`, ...(problems.length ? ['Not loaded:'] : []), ...problems.slice(0, 20),
+                ...(problems.length > 20 ? [`and ${problems.length - 20} more`] : [])].join('\n');
+            notice.style.color = problems.length ? '#c62828' : '#2e7d32';
         }
 
         function renderTable(data) {
@@ -208,9 +206,9 @@
 
             const logDiv = document.getElementById('analysis-log');
             logDiv.style.display = 'block';
-            logDiv.innerHTML = "Starting analysis...\n";
+            logDiv.textContent = "Starting analysis...\n";
 
-            let processed = 0;
+            let processed = 0, malignant = 0, failed = 0;
             
             // Iterate through loaded data
             for (let i = 0; i < loadedData.length; i++) {
@@ -223,7 +221,7 @@
                     const response = await fetch(PREDICT_URL, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ features: features, id: patientId })
+                        body: JSON.stringify({ features: features, id: patientId, access_code: accessCode() })
                     });
 
                     // ERROR HANDLING: Check if the request failed (e.g. 500 or 400)
@@ -244,27 +242,30 @@
                     
                     if (prediction === 'M') {
                         // LOGIC: If Malignant -> Add to Open Cases
+                        malignant++;
+                        openCases = openCases.filter(c => c.id !== patientId);
                         openCases.push({
                             id: patientId,
                             features: features,
                             date: new Date().toLocaleDateString(),
                             status: 'Malignant'
                         });
-                        logDiv.innerHTML += `[${patientId}] -> MALIGNANT (Added to Open Cases)\n`;
+                        logDiv.textContent += `[${patientId}] -> MALIGNANT (Added to Open Cases)\n`;
                     } else {
                         // LOGIC: If Benign -> Auto-save to DB
-                        logDiv.innerHTML += `[${patientId}] -> Benign (Archived to DB)\n`;
+                        logDiv.textContent += `[${patientId}] -> Benign (Archived to DB)\n`;
                     }
 
                 } catch (error) {
-                    logDiv.innerHTML += `[${patientId}] Error: ${error.message}\n`;
+                    logDiv.textContent += `[${patientId}] Error: ${error.message}\n`;
+                    failed++;
                 }
                 
                 // Auto-scroll log
                 logDiv.scrollTop = logDiv.scrollHeight;
             }
 
-            logDiv.innerHTML += `\nAnalysis Complete. ${openCases.length} new cases require review.`;
+            logDiv.textContent += `\nAnalysis complete: ${processed} analysed, ${malignant} to review` + (failed ? `, ${failed} FAILED (not analysed).` : '.');
         }
 
         // --- LOGIC: OPEN CASES ---
@@ -282,23 +283,22 @@
                 item.className = 'case-card';
                 item.innerHTML = `
                     <div>
-                        <strong>ID: ${c.id}</strong> <span style="color:#999; font-size:0.9em">(${c.date})</span><br>
+                        <strong class="case-id"></strong> <span style="color:#999; font-size:0.9em">(${c.date})</span><br>
                         <span class="status-badge status-malignant">Potential Malignancy</span>
                     </div>
                     <div>
-                        <button class="btn btn-success" onclick="resolveCase('${c.id}', 'Confirmed')">✓ Confirm</button>
-                        <button class="btn btn-danger" onclick="resolveCase('${c.id}', 'False Positive')">X False Positive</button>
+                        <button class="btn btn-success">✓ Confirm</button>
+                        <button class="btn btn-danger">X False Positive</button>
                     </div>
                 `;
+                item.querySelector('.case-id').textContent = `ID: ${c.id}`; // the id comes from a file, so never as HTML
+                item.querySelector('.btn-success').onclick = () => resolveCase(c.id, 'Confirmed');
+                item.querySelector('.btn-danger').onclick = () => resolveCase(c.id, 'False Positive');
                 list.appendChild(item);
             });
         }
 
         function resolveCase(id, resolution) {
-            // Find the case data to send back to the backend
-            const caseData = openCases.find(c => c.id === id);
-            const features = caseData ? caseData.features : [];
-            
             if(confirm(`Mark case ${id} as ${resolution}?`)) {
                 
                 // 1. Prepare the payload
@@ -306,7 +306,8 @@
                 const payload = {
                     operation: 'feedback',
                     id: id,
-                    resolution: resolution
+                    resolution: resolution,
+                    access_code: accessCode()
                 };
 
                 // 2. Send to API
@@ -351,6 +352,9 @@
             <input type="file" id="csvFileInput" accept=".csv" onchange="handleFileUpload(event)" />
         </div>
 
+        <!-- What was loaded, and what was not -->
+        <p id="file-notice" style="white-space:pre-line; text-align:center;"></p>
+
         <!-- Data Preview Table -->
         <div id="table-container" class="table-container">
             <table id="data-table">
@@ -358,6 +362,9 @@
                 <tbody id="data-table-body"></tbody>
             </table>
         </div>
+
+        <!-- Only needed when the Lambda has an ACCESS_CODE -->
+        <p style="text-align:center;">Access code (if your server asks for one): <input type="password" id="access-code" autocomplete="off"></p>
 
         <!-- Actions -->
         <div style="text-align:center; margin-top: 20px;">
